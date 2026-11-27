@@ -1,8 +1,12 @@
 #![forbid(unsafe_code)]
 
+pub mod help;
+pub mod llm;
+pub mod skins;
+
 use std::path::PathBuf;
 
-use egui::{Color32, RichText, ScrollArea, Ui};
+use egui::{RichText, ScrollArea, Ui};
 use egui_extras::{Column, TableBuilder};
 
 use auditcraft_core::bus::{Command, dispatch};
@@ -10,7 +14,11 @@ use auditcraft_core::model::{
     AuditEvent, CostSummary, EventQuery, IntegrityReport, LoopAlert, ProviderType, TraceSummary,
     WaterfallNode,
 };
+use auditcraft_core::skills;
 use auditcraft_core::store::AuditStore;
+
+use crate::llm::{ChatSession, LlmProvider};
+use crate::skins::{Palette, SkinId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveTab {
@@ -18,45 +26,23 @@ pub enum ActiveTab {
     Events,
     Loops,
     Costs,
+    LlmSettings,
 }
 
-/// High-contrast semantic palette for both Dark and Light modes (CRAFT_FLEET_RULES section 6).
-#[derive(Debug, Clone, Copy)]
-pub struct Palette {
-    pub text_primary: Color32,
-    pub text_muted: Color32,
-    pub accent: Color32,
-    pub danger: Color32,
-    pub ok: Color32,
-    pub local_badge: Color32,
-    pub cloud_badge: Color32,
+impl ActiveTab {
+    pub const ALL: [(Self, &'static str); 5] = [
+        (Self::Waterfall, "Causal Waterfall"),
+        (Self::Events, "FTS5 Events"),
+        (Self::Loops, "Loop Alerts"),
+        (Self::Costs, "Local vs Cloud Cost"),
+        (Self::LlmSettings, "LLM & Settings"),
+    ];
 }
 
-impl Palette {
-    pub fn for_theme(dark: bool) -> Self {
-        if dark {
-            Self {
-                text_primary: Color32::from_rgb(235, 240, 248),
-                text_muted: Color32::from_rgb(165, 178, 198),
-                accent: Color32::from_rgb(96, 165, 250),
-                danger: Color32::from_rgb(248, 113, 113),
-                ok: Color32::from_rgb(74, 222, 128),
-                local_badge: Color32::from_rgb(56, 189, 248),
-                cloud_badge: Color32::from_rgb(251, 191, 36),
-            }
-        } else {
-            // Strictly high-contrast on white background (never light grey on white)
-            Self {
-                text_primary: Color32::from_rgb(17, 24, 39),
-                text_muted: Color32::from_rgb(55, 65, 81),
-                accent: Color32::from_rgb(29, 78, 216),
-                danger: Color32::from_rgb(185, 28, 28),
-                ok: Color32::from_rgb(21, 128, 61),
-                local_badge: Color32::from_rgb(3, 105, 161),
-                cloud_badge: Color32::from_rgb(161, 98, 7),
-            }
-        }
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RightPaneTab {
+    AiChat,
+    Metadata,
 }
 
 /// Embeddable `egui::Ui` widget surface for standalone `auditcraft` and host apps (`devcraft`, `aicraft`).
@@ -64,7 +50,12 @@ pub struct AuditCraftView {
     store: AuditStore,
     pub db_label: String,
     pub active_tab: ActiveTab,
-    pub dark_mode: bool,
+    pub right_tab: RightPaneTab,
+    pub skin: SkinId,
+    pub last_dark_skin: SkinId,
+    pub show_left_sidebar: bool,
+    pub show_right_sidebar: bool,
+    pub show_tab_bar: bool,
     pub zoom: f32,
     pub fts_query: String,
     pub flagged_only: bool,
@@ -76,6 +67,7 @@ pub struct AuditCraftView {
     pub loops: Vec<LoopAlert>,
     pub costs: Option<CostSummary>,
     pub integrity: Option<IntegrityReport>,
+    pub chat: ChatSession,
     pub status_line: String,
 }
 
@@ -100,7 +92,12 @@ impl AuditCraftView {
             store,
             db_label,
             active_tab: ActiveTab::Waterfall,
-            dark_mode: true,
+            right_tab: RightPaneTab::AiChat,
+            skin: SkinId::BattleConsole,
+            last_dark_skin: SkinId::BattleConsole,
+            show_left_sidebar: true,
+            show_right_sidebar: true,
+            show_tab_bar: true,
             zoom: 1.0,
             fts_query: String::new(),
             flagged_only: false,
@@ -112,7 +109,24 @@ impl AuditCraftView {
             loops: Vec::new(),
             costs: None,
             integrity: None,
+            chat: ChatSession::new("AuditCraft"),
             status_line: "Ready".to_string(),
+        }
+    }
+
+    pub fn toggle_light_dark(&mut self) {
+        if self.skin.is_light() {
+            self.skin = self.last_dark_skin;
+        } else {
+            self.last_dark_skin = self.skin;
+            self.skin = SkinId::DaylightStudio;
+        }
+    }
+
+    pub fn cycle_skin(&mut self) {
+        self.skin = self.skin.next();
+        if !self.skin.is_light() {
+            self.last_dark_skin = self.skin;
         }
     }
 
@@ -132,6 +146,15 @@ impl AuditCraftView {
             Err(e) => {
                 self.status_line = format!("Integrity check error: {e}");
             }
+        }
+    }
+
+    pub fn export_atomic_snapshot(&mut self) {
+        let ts = chrono::Utc::now().format("%Y%m%d_%H%M%S");
+        let dest = std::env::temp_dir().join(format!("auditcraft-snapshot-{ts}.db"));
+        match self.store.backup_snapshot(&dest) {
+            Ok(p) => self.status_line = format!("Atomic WAL snapshot written: {p}"),
+            Err(e) => self.status_line = format!("Snapshot failed: {e}"),
         }
     }
 
@@ -165,48 +188,229 @@ impl AuditCraftView {
         self.costs = self.store.cost_summary().ok();
     }
 
-    pub fn show(&mut self, ui: &mut Ui) {
-        let pal = Palette::for_theme(self.dark_mode);
+    pub fn live_status_json(&self) -> String {
+        serde_json::json!({
+            "traces": self.traces.len(),
+            "loops": self.loops.len(),
+            "events_loaded": self.events.len(),
+            "total_cost_micro_usd": self.costs.as_ref().map_or(0, |c| c.total_cost_micro_usd),
+            "integrity_ok": self.integrity.as_ref().map(|r| r.ok),
+        })
+        .to_string()
+    }
 
-        // Top KPI and action bar
-        ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(
-                &mut self.active_tab,
-                ActiveTab::Waterfall,
-                "Causal Waterfall",
-            );
-            ui.selectable_value(&mut self.active_tab, ActiveTab::Events, "FTS5 Events");
-            ui.selectable_value(
-                &mut self.active_tab,
-                ActiveTab::Loops,
-                format!("Loop Alerts ({})", self.loops.len()),
-            );
-            ui.selectable_value(
-                &mut self.active_tab,
-                ActiveTab::Costs,
-                "Local vs Cloud Cost",
-            );
+    pub fn show_left_sidebar(&mut self, ui: &mut Ui) {
+        let pal = Palette::for_skin(self.skin);
+        ui.heading(RichText::new("AuditCraft").color(pal.accent));
+        ui.label(RichText::new("Causal Ledger").color(pal.text_muted));
+        ui.separator();
+        for (tab, label) in ActiveTab::ALL {
+            let text = if tab == ActiveTab::Loops && !self.loops.is_empty() {
+                format!("{label} ({})", self.loops.len())
+            } else {
+                label.to_string()
+            };
+            ui.selectable_value(&mut self.active_tab, tab, text);
+        }
+        ui.separator();
+        ui.label(
+            RichText::new("Quick Actions")
+                .strong()
+                .color(pal.text_muted),
+        );
+        if ui.button("Seed Demo").clicked() {
+            self.seed_demo();
+        }
+        if ui.button("Verify Chain").clicked() {
+            self.verify_integrity();
+        }
+        if ui.button("Atomic Snapshot").clicked() {
+            self.export_atomic_snapshot();
+        }
+    }
 
-            ui.separator();
-            if ui.button("Refresh").clicked() {
-                self.refresh();
-            }
-            if ui.button("Seed Demo").clicked() {
-                self.seed_demo();
-            }
-            if ui.button("Verify Chain").clicked() {
-                self.verify_integrity();
-            }
-            ui.separator();
-            ui.label(
-                RichText::new(format!("Zoom: {}%", (self.zoom * 100.0).round() as i32))
-                    .color(pal.text_muted),
+    pub fn show_right_sidebar(&mut self, ui: &mut Ui) {
+        let pal = Palette::for_skin(self.skin);
+        self.chat.poll();
+
+        ui.horizontal(|ui| {
+            ui.selectable_value(
+                &mut self.right_tab,
+                RightPaneTab::AiChat,
+                "AI Chat (Ctrl+J)",
             );
+            ui.selectable_value(&mut self.right_tab, RightPaneTab::Metadata, "Metadata");
         });
-
         ui.separator();
 
-        // KPI strip
+        match self.right_tab {
+            RightPaneTab::AiChat => {
+                if !self
+                    .chat
+                    .settings
+                    .provider
+                    .is_local(&self.chat.settings.endpoint)
+                {
+                    ui.label(
+                        RichText::new(format!(
+                            "Cloud provider active: {}",
+                            self.chat.settings.endpoint
+                        ))
+                        .strong()
+                        .color(pal.warn),
+                    );
+                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} / {}",
+                            self.chat.settings.provider.label(),
+                            self.chat.settings.model
+                        ))
+                        .color(pal.accent),
+                    );
+                    if ui.small_button("View Prompt").clicked() {
+                        self.chat.show_prompt_modal = !self.chat.show_prompt_modal;
+                    }
+                    if ui.small_button("Clear").clicked() {
+                        self.chat.messages.clear();
+                    }
+                });
+                if self.chat.show_prompt_modal {
+                    ui.group(|ui| {
+                        ui.label(
+                            RichText::new("Preprompt Preview")
+                                .strong()
+                                .color(pal.accent),
+                        );
+                        ScrollArea::vertical().max_height(120.0).show(ui, |ui| {
+                            let preview = self.current_preprompt();
+                            ui.code(preview);
+                        });
+                    });
+                }
+                ui.separator();
+                ScrollArea::vertical()
+                    .id_salt("audit_chat_scroll")
+                    .max_height(360.0)
+                    .show(ui, |ui| {
+                        if self.chat.messages.is_empty() {
+                            ui.label(
+                                RichText::new(
+                                    "Ask about loops, traces, or local-vs-cloud costs. Grounded in bundled SKILL.md + live status.",
+                                )
+                                .color(pal.text_muted),
+                            );
+                        }
+                        for msg in &self.chat.messages {
+                            let color = if msg.is_error {
+                                pal.danger
+                            } else if msg.role == "user" {
+                                pal.accent
+                            } else {
+                                pal.text_primary
+                            };
+                            ui.label(RichText::new(format!("{}:", msg.role)).strong().color(color));
+                            ui.label(RichText::new(&msg.content).color(color));
+                            ui.add_space(4.0);
+                        }
+                        if self.chat.busy {
+                            ui.label(RichText::new("Querying LLM...").color(pal.warn));
+                        }
+                    });
+                ui.separator();
+                ui.text_edit_multiline(&mut self.chat.draft);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(!self.chat.busy, egui::Button::new("Send"))
+                        .clicked()
+                    {
+                        let pre = self.current_preprompt();
+                        self.chat.send(pre);
+                    }
+                    if ui.button("LLM Settings").clicked() {
+                        self.active_tab = ActiveTab::LlmSettings;
+                    }
+                });
+            }
+            RightPaneTab::Metadata => {
+                if let Some(ref ev) = self.selected_event {
+                    ui.label(
+                        RichText::new("Selected Event Metadata")
+                            .strong()
+                            .color(pal.accent),
+                    );
+                    ui.label(format!("Event ID: {}", ev.event_id));
+                    ui.label(format!("Trace ID: {}", ev.trace_id));
+                    ui.label(format!("Agent: {}", ev.source_agent));
+                    ui.label(format!("Tool: {}", ev.tool_name));
+                    ui.label(format!("Provider: {}", ev.provider_type.as_str()));
+                    ui.label(format!("Latency: {} ms", ev.latency_ms));
+                    ui.label(format!(
+                        "Tokens: {} in / {} out",
+                        ev.tokens_in, ev.tokens_out
+                    ));
+                    ui.label(format!("Cost: {} uUSD", ev.cost_micro_usd));
+                    ui.label(
+                        RichText::new(format!("BLAKE3 FP: {}", ev.blake3_fp)).color(pal.text_muted),
+                    );
+                    ui.label(
+                        RichText::new(format!("Chain Hash: {}", ev.chain_hash))
+                            .color(pal.text_muted),
+                    );
+                    ui.separator();
+                    ui.code(&ev.payload_json);
+                } else {
+                    ui.label(
+                        RichText::new("Select an event in Causal Waterfall to inspect metadata.")
+                            .color(pal.text_muted),
+                    );
+                }
+            }
+        }
+    }
+
+    fn current_preprompt(&self) -> String {
+        let sel = self
+            .selected_event
+            .as_ref()
+            .and_then(|e| serde_json::to_string_pretty(e).ok())
+            .unwrap_or_default();
+        self.chat.build_preprompt(
+            "AuditCraft",
+            &skills::combined_skills_prompt(),
+            &self.live_status_json(),
+            &sel,
+        )
+    }
+
+    pub fn show(&mut self, ui: &mut Ui) {
+        let pal = Palette::for_skin(self.skin);
+
+        if self.show_tab_bar {
+            ui.horizontal_wrapped(|ui| {
+                for (tab, label) in ActiveTab::ALL {
+                    ui.selectable_value(&mut self.active_tab, tab, label);
+                }
+                ui.separator();
+                if ui.button(format!("Skin: {}", self.skin.label())).clicked() {
+                    self.cycle_skin();
+                }
+                let mode_btn = if self.skin.is_light() {
+                    "Dark"
+                } else {
+                    "Light"
+                };
+                if ui.button(mode_btn).clicked() {
+                    self.toggle_light_dark();
+                }
+                if ui.button("Refresh").clicked() {
+                    self.refresh();
+                }
+            });
+            ui.separator();
+        }
+
         if let Some(ref c) = self.costs {
             ui.horizontal_wrapped(|ui| {
                 ui.label(
@@ -251,6 +455,7 @@ impl AuditCraftView {
             ActiveTab::Events => self.show_events(ui, pal),
             ActiveTab::Loops => self.show_loops(ui, pal),
             ActiveTab::Costs => self.show_costs(ui, pal),
+            ActiveTab::LlmSettings => self.show_llm_settings(ui, pal),
         }
 
         ui.separator();
@@ -258,7 +463,65 @@ impl AuditCraftView {
             ui.label(RichText::new(&self.status_line).color(pal.text_muted));
             ui.separator();
             ui.label(RichText::new(format!("DB: {}", self.db_label)).color(pal.text_muted));
+            ui.separator();
+            ui.label(
+                RichText::new(format!("Zoom: {}%", (self.zoom * 100.0).round() as i32))
+                    .color(pal.text_muted),
+            );
         });
+    }
+
+    fn show_llm_settings(&mut self, ui: &mut Ui, pal: Palette) {
+        ui.heading("LLM Provider & In-App Chat Settings");
+        ui.label(
+            RichText::new("Local Ollama is default. API keys are read from environment variables and never saved to disk.")
+                .color(pal.text_muted),
+        );
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label("Provider:");
+            ui.selectable_value(
+                &mut self.chat.settings.provider,
+                LlmProvider::Ollama,
+                "Ollama (Local)",
+            );
+            ui.selectable_value(
+                &mut self.chat.settings.provider,
+                LlmProvider::OpenAiCompatible,
+                "OpenAI-Compatible",
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.label("Endpoint URL:");
+            ui.text_edit_singleline(&mut self.chat.settings.endpoint);
+        });
+        ui.horizontal(|ui| {
+            ui.label("Model:");
+            ui.text_edit_singleline(&mut self.chat.settings.model);
+        });
+        ui.horizontal(|ui| {
+            ui.label("Temperature:");
+            ui.add(egui::Slider::new(
+                &mut self.chat.settings.temperature,
+                0.0..=1.5,
+            ));
+        });
+        ui.horizontal(|ui| {
+            ui.label("Context (num_ctx):");
+            ui.add(egui::DragValue::new(&mut self.chat.settings.num_ctx).range(2048..=131072));
+        });
+        ui.horizontal(|ui| {
+            ui.label("API Key Env Var:");
+            ui.text_edit_singleline(&mut self.chat.settings.api_key_env);
+        });
+        ui.label("Extra User Instructions:");
+        ui.text_edit_multiline(&mut self.chat.settings.extra_instructions);
+        if ui.button("Save LLM Settings").clicked() {
+            match self.chat.settings.save("AuditCraft") {
+                Ok(()) => self.status_line = "Saved LLM settings".to_string(),
+                Err(e) => self.status_line = format!("Save failed: {e}"),
+            }
+        }
     }
 
     fn show_waterfall(&mut self, ui: &mut Ui, pal: Palette) {
@@ -329,24 +592,11 @@ impl AuditCraftView {
                             .clicked()
                         {
                             self.selected_event = Some(node.event);
+                            self.right_tab = RightPaneTab::Metadata;
                         }
                     }
                 });
         });
-
-        if let Some(ref ev) = self.selected_event {
-            ui.separator();
-            ui.label(
-                RichText::new(format!(
-                    "Selected Event {} | fp: {} | chain: {}",
-                    ev.event_id,
-                    ev.blake3_fp.chars().take(16).collect::<String>(),
-                    ev.chain_hash.chars().take(16).collect::<String>()
-                ))
-                .color(pal.accent),
-            );
-            ui.code(&ev.payload_json);
-        }
     }
 
     fn show_events(&mut self, ui: &mut Ui, pal: Palette) {
@@ -502,18 +752,21 @@ mod tests {
     }
 
     #[test]
-    fn light_and_dark_palettes_maintain_high_contrast() {
-        let light = Palette::for_theme(false);
-        let dark = Palette::for_theme(true);
-        // Light mode text must be dark (low RGB sum), never light grey on white
+    fn all_nine_trade_dress_skins_maintain_high_contrast() {
+        let light = Palette::for_skin(SkinId::DaylightStudio);
         let light_sum: u16 = u16::from(light.text_primary.r())
             + u16::from(light.text_primary.g())
             + u16::from(light.text_primary.b());
         assert!(light_sum < 150);
-        // Dark mode text must be bright
-        let dark_sum: u16 = u16::from(dark.text_primary.r())
-            + u16::from(dark.text_primary.g())
-            + u16::from(dark.text_primary.b());
-        assert!(dark_sum > 600);
+
+        for skin in SkinId::ALL {
+            if !skin.is_light() {
+                let p = Palette::for_skin(skin);
+                let sum: u16 = u16::from(p.text_primary.r())
+                    + u16::from(p.text_primary.g())
+                    + u16::from(p.text_primary.b());
+                assert!(sum > 600);
+            }
+        }
     }
 }

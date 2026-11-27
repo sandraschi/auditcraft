@@ -463,6 +463,7 @@ name = "auditcraft-app"
 version = "0.1.0-alpha.1"
 dependencies = [
  "auditcraft-core",
+ "chrono",
  "eframe",
  "egui",
  "egui_extras",
