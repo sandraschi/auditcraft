@@ -1,0 +1,23 @@
+[package]
+name = "auditcraft-mcp"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "auditcraft-mcp"
+path = "src/main.rs"
+
+[dependencies]
+auditcraft-core = { path = "../auditcraft-core" }
+serde.workspace = true
+serde_json.workspace = true
+clap.workspace = true
+tokio.workspace = true
+axum.workspace = true
+tokio-stream.workspace = true
