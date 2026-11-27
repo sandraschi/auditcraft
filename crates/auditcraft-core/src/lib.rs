@@ -3,6 +3,7 @@
 pub mod bus;
 pub mod dag;
 pub mod model;
+pub mod skills;
 pub mod store;
 
 use std::path::PathBuf;

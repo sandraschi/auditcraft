@@ -3,10 +3,12 @@ use std::io::{self, BufRead, Write};
 use serde_json::{Value, json};
 
 use auditcraft_core::bus::{
-    CMD_COST_SUMMARY, CMD_GET_TRACE_TREE, CMD_LIST_LOOPS, CMD_LIST_TRACES, CMD_LOG_EVENT,
-    CMD_QUERY_EVENTS, CMD_SEED_DEMO, CMD_VERIFY_INTEGRITY, Command, dispatch,
+    CMD_BACKUP_SNAPSHOT, CMD_COST_SUMMARY, CMD_GET_TRACE_TREE, CMD_LIST_LOOPS, CMD_LIST_TRACES,
+    CMD_LOG_EVENT, CMD_QUERY_EVENTS, CMD_SEED_DEMO, CMD_SKILL_READ, CMD_VERIFY_INTEGRITY, Command,
+    dispatch,
 };
 use auditcraft_core::model::{EventQuery, NewEventInput};
+use auditcraft_core::skills;
 use auditcraft_core::store::AuditStore;
 
 pub const MCP_PROTOCOL_VERSION: &str = "2026-07-28";
@@ -89,6 +91,23 @@ pub fn tools_list() -> Value {
             "name": CMD_SEED_DEMO,
             "description": "Idempotently seed deterministic demo traces (data_origin = demo) including a 3-hit retry loop.",
             "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": CMD_BACKUP_SNAPSHOT,
+            "description": "Export an atomic, single-file SQLite VACUUM INTO snapshot safe for LifeboatCraft backup of the append-only ledger.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["dest_path"],
+                "properties": { "dest_path": { "type": "string" } }
+            }
+        },
+        {
+            "name": CMD_SKILL_READ,
+            "description": "List bundled AuditCraft skills (when name is omitted) or read a skill's markdown body.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "name": { "type": "string" } }
+            }
         }
     ])
 }
@@ -128,6 +147,24 @@ pub fn call_tool(store: &mut AuditStore, name: &str, args: Value) -> Value {
             dispatch(store, Command::VerifyIntegrity)
         }
         CMD_SEED_DEMO | "audit.seed_demo" => dispatch(store, Command::SeedDemo),
+        CMD_BACKUP_SNAPSHOT | "audit.backup_snapshot" => {
+            match args.get("dest_path").and_then(Value::as_str) {
+                Some(p) => dispatch(
+                    store,
+                    Command::BackupSnapshot {
+                        dest_path: p.to_string(),
+                    },
+                ),
+                None => json!({ "error": "missing required argument: dest_path" }),
+            }
+        }
+        CMD_SKILL_READ | "audit.skill_read" => {
+            let name = args
+                .get("name")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            dispatch(store, Command::SkillRead { name })
+        }
         other => json!({ "error": format!("unknown tool: {other}") }),
     }
 }
@@ -148,7 +185,10 @@ pub fn handle_jsonrpc_request(store: &mut AuditStore, req: &Value) -> Option<Val
             "id": id_val,
             "result": {
                 "protocolVersion": MCP_PROTOCOL_VERSION,
-                "capabilities": { "tools": {} },
+                "capabilities": {
+                    "tools": {},
+                    "resources": { "listChanged": false }
+                },
                 "serverInfo": {
                     "name": "auditcraft-mcp",
                     "version": env!("CARGO_PKG_VERSION")
@@ -160,6 +200,48 @@ pub fn handle_jsonrpc_request(store: &mut AuditStore, req: &Value) -> Option<Val
             "id": id_val,
             "result": {}
         }),
+        "resources/list" => {
+            let list: Vec<Value> = skills::list_skills()
+                .into_iter()
+                .map(|s| {
+                    json!({
+                        "uri": s.uri,
+                        "name": s.name,
+                        "description": s.description,
+                        "mimeType": s.mime_type
+                    })
+                })
+                .collect();
+            json!({
+                "jsonrpc": "2.0",
+                "id": id_val,
+                "result": { "resources": list }
+            })
+        }
+        "resources/read" => {
+            let uri = req
+                .pointer("/params/uri")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            match skills::read_skill_by_uri(uri) {
+                Some(body) => json!({
+                    "jsonrpc": "2.0",
+                    "id": id_val,
+                    "result": {
+                        "contents": [{
+                            "uri": uri,
+                            "mimeType": "text/markdown",
+                            "text": body
+                        }]
+                    }
+                }),
+                None => json!({
+                    "jsonrpc": "2.0",
+                    "id": id_val,
+                    "error": { "code": -32002, "message": format!("resource not found: {uri}") }
+                }),
+            }
+        }
         "tools/list" => json!({
             "jsonrpc": "2.0",
             "id": id_val,
@@ -262,7 +344,25 @@ mod tests {
             .and_then(Value::as_array)
             .map(Vec::len)
             .unwrap_or(0);
-        assert_eq!(count, 8);
+        assert_eq!(count, 10);
+
+        let res_list = handle_jsonrpc_request(
+            &mut store,
+            &json!({"jsonrpc":"2.0","id":21,"method":"resources/list"}),
+        );
+        assert!(res_list.as_ref().is_some_and(|r| {
+            r.pointer("/result/resources/0/uri").and_then(Value::as_str)
+                == Some("skill://auditcraft-workflow/SKILL.md")
+        }));
+        let missing = handle_jsonrpc_request(
+            &mut store,
+            &json!({"jsonrpc":"2.0","id":22,"method":"resources/read","params":{"uri":"skill://nope/SKILL.md"}}),
+        );
+        assert!(
+            missing.as_ref().is_some_and(|r| {
+                r.pointer("/error/code").and_then(Value::as_i64) == Some(-32002)
+            })
+        );
     }
 
     #[test]

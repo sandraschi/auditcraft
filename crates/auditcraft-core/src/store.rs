@@ -662,6 +662,27 @@ impl AuditStore {
         Ok(inserted)
     }
 
+    /// Export an atomic, single-file SQLite WAL-consistent snapshot using `VACUUM INTO`.
+    /// Safe for LifeboatCraft backup of append-only hash chains without WAL split risk.
+    pub fn backup_snapshot(&self, dest: &Path) -> AuditResult<String> {
+        let dest_str = dest.to_string_lossy().to_string();
+        if dest_str.trim().is_empty() {
+            return Err(crate::AuditError::InvalidInput(
+                "backup destination path cannot be empty".to_string(),
+            ));
+        }
+        if let Some(parent) = dest.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        if dest.exists() {
+            std::fs::remove_file(dest)?;
+        }
+        self.conn.execute("VACUUM INTO ?1", params![&dest_str])?;
+        Ok(dest_str)
+    }
+
     /// Expose a summary map of event counts by trace for quick health checks.
     pub fn trace_event_counts(&self) -> AuditResult<HashMap<String, u64>> {
         let mut stmt = self

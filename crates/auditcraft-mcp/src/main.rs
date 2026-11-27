@@ -91,10 +91,31 @@ enum Commands {
     Costs,
     /// Verify append-only BLAKE3 fingerprints and chain hashes from genesis
     Verify,
+    /// Export an atomic single-file SQLite VACUUM INTO snapshot (safe for LifeboatCraft backup)
+    Backup { dest: PathBuf },
+    /// Inspect or export bundled Agent Skills
+    Skills {
+        #[command(subcommand)]
+        action: SkillAction,
+    },
     /// Launch opt-in Tailnet HTTP/SSE live companion (claimed port 11265)
     Web {
         #[arg(long, default_value = "127.0.0.1:11265")]
         bind: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum SkillAction {
+    List,
+    Show {
+        name: String,
+    },
+    Export {
+        #[arg(long)]
+        to: PathBuf,
+        #[arg(long, default_value_t = false)]
+        force: bool,
     },
 }
 
@@ -218,6 +239,27 @@ fn main() -> ExitCode {
         Commands::Loops => Command::ListLoops,
         Commands::Costs => Command::CostSummary,
         Commands::Verify => Command::VerifyIntegrity,
+        Commands::Backup { dest } => Command::BackupSnapshot {
+            dest_path: dest.to_string_lossy().to_string(),
+        },
+        Commands::Skills { action } => match action {
+            SkillAction::List => Command::SkillRead { name: None },
+            SkillAction::Show { name } => Command::SkillRead { name: Some(name) },
+            SkillAction::Export { to, force } => {
+                match auditcraft_core::skills::export_skills(&to, force) {
+                    Ok(paths) => {
+                        for p in paths {
+                            println!("{p}");
+                        }
+                        return ExitCode::SUCCESS;
+                    }
+                    Err(e) => {
+                        eprintln!("[auditcraft-mcp] skills export failed: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+        },
         Commands::Mcp | Commands::Web { .. } => return ExitCode::SUCCESS,
     };
 
