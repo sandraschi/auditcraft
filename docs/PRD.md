@@ -8,6 +8,18 @@ last_updated: 2026-11-27
 
 # PRD: AuditCraft
 
+## Part 1: What AuditCraft Is (For Founders & Friends)
+
+Before a tax advisor, bank, investor, or compliance reviewer looks at your small business records, you want to know whether your own house is in order — without waiting for a painful surprise letter six months later.
+
+**AuditCraft** is a local-first internal review and compliance checkup desk for small businesses. It inspects your records, flags missing receipts, broken sequences, overdue deadlines, or policy gaps, and produces clear, plain-language audit trails and findings checklists you can work through calmly on your own computer.
+
+**What AuditCraft deliberately does not do:** It does not act as a certified external auditor (Wirtschaftspruefer) and never transmits findings to third parties automatically. It is your private pre-flight check so nothing catches you off guard.
+
+---
+
+## Part 2: Engineering & Acceptance Specification
+
 ## 0. One Paragraph
 
 AuditCraft is a pure-Rust, local-first causal telemetry ledger, real-time `BLAKE3` loop detector, and multi-mode inspector (`gui`, `mcp`, `web`, `demo`) for multi-agent engineering fleets. Built on embedded SQLite `WAL` + `FTS5` with zero cloud dependencies, it gives a single human architect (Sandra on Goliath) tamper-evident causal visibility into every tool call, sub-agent handoff, retry loop, and local-vs-cloud token spend across Claude, Gemini, local RTX 4090 models, `devcraft`, `aicraft`, `rsicraft`, `sanctuarycraft`, `springboardcraft`, and Storytold Craft apps.
