@@ -10,7 +10,7 @@ last_updated: 2026-11-27
 
 ## Part 1: What AuditCraft Is (For Founders & Friends)
 
-Before a tax advisor, bank, investor, or compliance reviewer looks at your small business records, you want to know whether your own house is in order — without waiting for a painful surprise letter six months later.
+Before a tax advisor, bank, investor, or compliance reviewer looks at your small business records, you want to know whether your own house is in order - without waiting for a painful surprise letter six months later.
 
 **AuditCraft** is a local-first internal review and compliance checkup desk for small businesses. It inspects your records, flags missing receipts, broken sequences, overdue deadlines, or policy gaps, and produces clear, plain-language audit trails and findings checklists you can work through calmly on your own computer.
 
